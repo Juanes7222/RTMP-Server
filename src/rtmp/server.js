@@ -212,7 +212,8 @@ export class RtmpServer {
       this.#hookFrames(session);
       const ip = stripPort(session.ip);
       this.#logger.debug(`Publicador ${session.id} registrado desde ${ip}`);
-      this.#publish({ ...this.#basics() });
+      // El estado se publica al final del gracia, junto al aviso. Así un
+      // intento de publicación de milisegundos no enciende el panel.
       this.#scheduleNotice(session, {
         type: 'success',
         icon: 'video',
@@ -233,10 +234,7 @@ export class RtmpServer {
       this.#frames.reset();
 
       const ip = stripPort(session.ip);
-      this.#logger.debug(
-        `donePublish ${session.id} duración ${Date.now() - (session.createTime ?? Date.now())} ms`,
-      );
-      this.#publish({ ...this.#basics() });
+      const duration = Date.now() - (session.createTime ?? Date.now());
       if (this.#finishNotice(session)) {
         this.#logger.warn(`Cámara desconectada (${ip})`);
         this.#publish({
@@ -249,6 +247,10 @@ export class RtmpServer {
           icon: 'wifi-off',
           message: `Cámara desconectada (${ip})`,
         });
+      } else {
+        this.#logger.info(
+          `Intento de publicación efímero: sesión ${session.id} desde ${ip}, ${duration} ms`,
+        );
       }
     });
 
@@ -257,7 +259,6 @@ export class RtmpServer {
       const ip = stripPort(session.ip);
       this.#players.set(session.id, ip);
       this.#logger.debug(`Reproductor ${session.id} registrado desde ${ip}`);
-      this.#publish({ ...this.#basics() });
       this.#scheduleNotice(session, {
         type: 'success',
         icon: 'monitor',
@@ -276,7 +277,6 @@ export class RtmpServer {
         `donePlay ${session.id} duración ${Date.now() - (session.createTime ?? Date.now())} ms`,
       );
       this.#players.delete(session.id);
-      this.#publish({ ...this.#basics() });
       if (this.#finishNotice(session)) {
         this.#logger.warn(`OBS desconectado (${ip})`);
         this.#publish({

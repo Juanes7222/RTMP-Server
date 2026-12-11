@@ -163,6 +163,7 @@ test('normaliza direcciones IPv4 mapeadas en IPv6', async () => {
   const { nms, posts } = await harness();
 
   nms.emit('postPlay', session('s1', '::ffff:192.168.40.4'));
+  await settle();
 
   assert.equal(statePatches(posts).at(-1).obsIP, '192.168.40.4');
 });
@@ -177,6 +178,37 @@ test('avisa cuando no puede aplicar TCP_NODELAY', async () => {
   await harness({ logger });
 
   assert.ok(warnings.some((message) => message.includes('TCP_NODELAY')));
+});
+
+test('registra los intentos de publicación que mueren antes del gracia', async () => {
+  const info = [];
+  const logger = {
+    debug() {}, success() {}, warn() {}, error() {},
+    info(message) { info.push(message); },
+  };
+  const { nms } = await harness({ logger });
+  const publisher = session('a', '192.168.40.4');
+  publisher.createTime = Date.now();
+
+  nms.emit('postPublish', publisher);
+  nms.emit('donePublish', publisher);
+
+  assert.ok(info.some((message) => message.includes('efímero') && message.includes('192.168.40.4')));
+});
+
+test('el estado no destella con publicaciones efímeras pero sí anuncia las estables', async () => {
+  const { nms, posts } = await harness();
+  const short = session('a', '192.168.40.4');
+
+  nms.emit('postPublish', short);
+  assert.equal(statePatches(posts).at(-1).status, 'waiting_camera');
+  nms.emit('donePublish', short);
+  await settle();
+  assert.equal(statePatches(posts).some((patch) => patch.status === 'camera_only'), false);
+
+  nms.emit('postPublish', session('b', '192.168.40.5'));
+  await settle();
+  assert.equal(statePatches(posts).at(-1).status, 'camera_only');
 });
 
 test('un paquete malformado no impide la difusión', async () => {
