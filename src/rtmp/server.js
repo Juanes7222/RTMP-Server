@@ -21,8 +21,9 @@ function quietenNmsLogger() {
 
 function stripPort(address) {
   if (typeof address !== 'string') return null;
-  const ipv4 = /^(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?$/.exec(address.trim());
-  return ipv4 ? ipv4[1] : address.trim();
+  const clean = address.trim().replace(/^::ffff:/, '');
+  const ipv4 = /^(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?$/.exec(clean);
+  return ipv4 ? ipv4[1] : clean;
 }
 
 // Identificadores de códec de FLV, los que llegan en los metadatos del stream.
@@ -37,7 +38,7 @@ function codecLabel(table, value) {
 }
 
 /** Puente HTTP hacia el panel, con keep-alive para no abrir un socket por evento. */
-class DashboardBridge {
+export class DashboardBridge {
   #url;
   #agent;
   #logger;
@@ -46,10 +47,16 @@ class DashboardBridge {
   constructor({ url, logger }) {
     this.#url = new URL(url);
     this.#logger = logger;
-    this.#agent = new http.Agent({ keepAlive: true, maxSockets: 2, timeout: 5000 });
+    // Un solo socket mantiene el orden de los eventos: con dos, un
+    // "desconectado" podía llegar antes que su "conectado".
+    this.#agent = new http.Agent({ keepAlive: true, maxSockets: 1, timeout: 5000 });
   }
 
   post(path, payload) {
+    return this.#send(path, payload);
+  }
+
+  #send(path, payload) {
     return new Promise((resolve) => {
       const body = JSON.stringify(payload);
       const request = http.request(
@@ -107,6 +114,9 @@ export class RtmpServer {
 
   #bitrateSample = null;
   #bitrateKbps = 0;
+  #lastReceivedBytes = 0;
+  #lastProgressAt = 0;
+  #stallClosing = new Set();
 
   #frames = createFrameRateMeter();
   #measuredFps = null;
@@ -115,10 +125,15 @@ export class RtmpServer {
   #tickTimer = null;
   #heartbeatTimer = null;
 
-  constructor({ config = createConfig(), logger } = {}) {
+  #nmsFactory;
+  #pendingNotices = new Map();
+  #announcedSessions = new Set();
+
+  constructor({ config = createConfig(), logger, nmsFactory, bridge } = {}) {
     this.#config = config;
     this.#logger = logger ?? { debug() {}, info() {}, success() {}, warn() {}, error() {} };
-    this.#bridge = new DashboardBridge({ url: config.dashboard.internalUrl, logger: this.#logger });
+    this.#nmsFactory = nmsFactory ?? ((nmsConfig) => new NodeMediaServer(nmsConfig));
+    this.#bridge = bridge ?? new DashboardBridge({ url: config.dashboard.internalUrl, logger: this.#logger });
   }
 
   get bitrateKbps() {
@@ -128,7 +143,7 @@ export class RtmpServer {
   async start() {
     const { rtmp } = this.#config;
 
-    this.#nms = new NodeMediaServer({
+    this.#nms = this.#nmsFactory({
       bind: this.#config.host,
       rtmp: { port: rtmp.port },
       // NodeMediaServer valida las firmas de publicación si hay secreto.
@@ -149,6 +164,7 @@ export class RtmpServer {
       lastEventTime: new Date().toISOString(),
     });
 
+    this.#startHeartbeat();
     this.#logger.success(`Servidor RTMP escuchando en el puerto ${rtmp.port}`);
     return this;
   }
@@ -158,6 +174,10 @@ export class RtmpServer {
     clearInterval(this.#heartbeatTimer);
     this.#tickTimer = null;
     this.#heartbeatTimer = null;
+
+    for (const timer of this.#pendingNotices.values()) clearTimeout(timer);
+    this.#pendingNotices.clear();
+    this.#announcedSessions.clear();
 
     await this.#publish({
       status: 'stopped',
@@ -178,23 +198,22 @@ export class RtmpServer {
     const nms = this.#nms;
 
     nms.on('postPublish', (session) => {
+      // NMS emite postPublish ANTES de comprobar duplicados y auth: un path
+      // ocupado por una sesión zombi llega hasta aquí y debe ignorarse.
+      if (this.#publisher) return;
       this.#publisher = session;
       this.#bitrateSample = null;
       this.#bitrateKbps = 0;
       this.#measuredFps = null;
+      this.#lastReceivedBytes = 0;
+      this.#lastProgressAt = Date.now();
+      this.#stallClosing.clear();
       this.#frames.reset();
       this.#hookFrames(session);
       const ip = stripPort(session.ip);
-
-      this.#logger.success(`Cámara conectada y transmitiendo desde ${ip} (${session.streamPath})`);
-      this.#publish({
-        ...this.#basics(),
-        cameraConnected: true,
-        cameraIP: ip,
-        lastEvent: `Cámara conectada desde ${ip}`,
-        lastEventTime: new Date().toISOString(),
-      });
-      void this.#pushActivity({
+      this.#logger.debug(`Publicador ${session.id} registrado desde ${ip}`);
+      this.#publish({ ...this.#basics() });
+      this.#scheduleNotice(session, {
         type: 'success',
         icon: 'video',
         message: `Cámara conectada desde ${ip}`,
@@ -204,42 +223,42 @@ export class RtmpServer {
     });
 
     nms.on('donePublish', (session) => {
-      const ip = stripPort(session.ip);
+      // Un donePublish tardío de la sesión vieja no debe borrar la nueva.
+      if (this.#publisher !== session) return;
       this.#publisher = null;
       this.#bitrateSample = null;
       this.#bitrateKbps = 0;
       this.#measuredFps = null;
+      this.#stallClosing.delete(session.id);
       this.#frames.reset();
 
-      this.#logger.warn(`Cámara desconectada (${ip})`);
-      this.#publish({
-        ...this.#basics(),
-        cameraConnected: false,
-        cameraIP: null,
-        lastEvent: `Cámara desconectada (${ip})`,
-        lastEventTime: new Date().toISOString(),
-        stream: this.#streamSnapshot(),
-      });
-      void this.#pushActivity({
-        type: 'warning',
-        icon: 'wifi-off',
-        message: `Cámara desconectada (${ip})`,
-      });
+      const ip = stripPort(session.ip);
+      this.#logger.debug(
+        `donePublish ${session.id} duración ${Date.now() - (session.createTime ?? Date.now())} ms`,
+      );
+      this.#publish({ ...this.#basics() });
+      if (this.#finishNotice(session)) {
+        this.#logger.warn(`Cámara desconectada (${ip})`);
+        this.#publish({
+          ...this.#basics(),
+          lastEvent: `Cámara desconectada (${ip})`,
+          lastEventTime: new Date().toISOString(),
+        });
+        void this.#pushActivity({
+          type: 'warning',
+          icon: 'wifi-off',
+          message: `Cámara desconectada (${ip})`,
+        });
+      }
     });
 
     nms.on('postPlay', (session) => {
+      if (this.#players.has(session.id)) return;
       const ip = stripPort(session.ip);
       this.#players.set(session.id, ip);
-
-      this.#logger.success(`OBS conectado desde ${ip}`);
-      this.#publish({
-        ...this.#basics(),
-        obsConnected: true,
-        obsIP: ip,
-        lastEvent: `OBS conectado desde ${ip}`,
-        lastEventTime: new Date().toISOString(),
-      });
-      void this.#pushActivity({
+      this.#logger.debug(`Reproductor ${session.id} registrado desde ${ip}`);
+      this.#publish({ ...this.#basics() });
+      this.#scheduleNotice(session, {
         type: 'success',
         icon: 'monitor',
         message: `OBS conectado desde ${ip}`,
@@ -249,29 +268,69 @@ export class RtmpServer {
     });
 
     nms.on('donePlay', (session) => {
+      // NMS también emite donePlay para sesiones rechazadas que nunca
+      // llegaron a postPlay: no deben anunciarse como desconexión.
+      if (!this.#players.has(session.id)) return;
       const ip = this.#players.get(session.id) ?? stripPort(session.ip);
+      this.#logger.debug(
+        `donePlay ${session.id} duración ${Date.now() - (session.createTime ?? Date.now())} ms`,
+      );
       this.#players.delete(session.id);
-
-      this.#logger.warn(`OBS desconectado (${ip})`);
-      this.#publish({
-        ...this.#basics(),
-        obsConnected: false,
-        obsIP: null,
-        lastEvent: `OBS desconectado (${ip})`,
-        lastEventTime: new Date().toISOString(),
-      });
-      void this.#pushActivity({
-        type: 'warning',
-        icon: 'wifi-off',
-        message: `OBS desconectado (${ip})`,
-      });
+      this.#publish({ ...this.#basics() });
+      if (this.#finishNotice(session)) {
+        this.#logger.warn(`OBS desconectado (${ip})`);
+        this.#publish({
+          ...this.#basics(),
+          lastEvent: `OBS desconectado (${ip})`,
+          lastEventTime: new Date().toISOString(),
+        });
+        void this.#pushActivity({
+          type: 'warning',
+          icon: 'wifi-off',
+          message: `OBS desconectado (${ip})`,
+        });
+      }
     });
 
     nms.on('prePlay', (session) => {
       if (!session.broadcast?.publisher) {
-        this.#logger.info('Reproductor conectado sin stream publicado; reintentará.');
+        this.#logger.debug(`Reproductor ${session.id} esperando publicador`);
       }
     });
+  }
+
+  /**
+   * Solo se anuncia una conexión si sobrevive al periodo de gracia. Un OBS
+   * que abre y cierra en milisegundos no debe llenar el feed de actividad.
+   */
+  #scheduleNotice(session, activity) {
+    const id = session.id;
+    const previous = this.#pendingNotices.get(id);
+    if (previous) clearTimeout(previous);
+
+    const timer = setTimeout(() => {
+      this.#pendingNotices.delete(id);
+      this.#announcedSessions.add(id);
+      this.#logger.success(activity.message);
+      void this.#pushActivity(activity);
+      this.#publish({
+        ...this.#basics(),
+        lastEvent: activity.message,
+        lastEventTime: new Date().toISOString(),
+      });
+    }, this.#config.dashboard.connectionDebounceMs);
+    timer.unref?.();
+    this.#pendingNotices.set(id, timer);
+  }
+
+  /** Cancela el aviso pendiente; devuelve si ya se había anunciado. */
+  #finishNotice(session) {
+    const timer = this.#pendingNotices.get(session.id);
+    if (timer) {
+      clearTimeout(timer);
+      this.#pendingNotices.delete(session.id);
+    }
+    return this.#announcedSessions.delete(session.id);
   }
 
   /** Estado base recalculado a partir de las sesiones activas. */
@@ -318,7 +377,10 @@ export class RtmpServer {
    */
   #tuneSockets() {
     const tcpServer = this.#nms?.rtmpServer?.tcpServer;
-    if (!tcpServer) return;
+    if (!tcpServer) {
+      this.#logger.warn('No se pudo aplicar TCP_NODELAY: rtmpServer.tcpServer no disponible');
+      return;
+    }
 
     tcpServer.on('connection', (socket) => {
       socket.setNoDelay(true);
@@ -339,7 +401,13 @@ export class RtmpServer {
     const original = broadcast.broadcastMessage;
 
     broadcast.broadcastMessage = (packet) => {
-      if (packet?.flags === 3 || packet?.flags === 4) meter.count();
+      // El conteo es solo telemetría: un paquete malformado no debe tumbar
+      // la sesión del publicador ni impedir la difusión.
+      try {
+        if (packet?.flags === 3 || packet?.flags === 4) meter.count();
+      } catch (error) {
+        this.#logger.debug(`No se pudo contar el fotograma: ${error.message}`);
+      }
       return original.call(broadcast, packet);
     };
 
@@ -368,19 +436,47 @@ export class RtmpServer {
       }
 
       this.#bitrateSample = { at: now, bytes };
+      this.#watchForStall(publisher, bytes, now);
       this.#measuredFps = this.#frames.sample(now);
       this.#logger.debug(`Rendimiento: ${this.#bitrateKbps} kbps, ${this.#measuredFps} fps`);
       this.#publish({ ...this.#basics() });
     }, this.#config.metrics.intervalMs);
 
     this.#tickTimer.unref?.();
+  }
 
-    if (!this.#heartbeatTimer) {
-      this.#heartbeatTimer = setInterval(() => {
-        if (this.#publisher || this.#players.size > 0) this.#publish({ ...this.#basics() });
-      }, this.#config.dashboard.heartbeatMs);
-      this.#heartbeatTimer.unref?.();
+  /**
+   * Un publicador que deja de enviar bytes suele ser un socket zombi: NMS
+   * mantiene ocupado el streamPath y rechaza los reintentos de la cámara.
+   */
+  #watchForStall(publisher, bytes, now) {
+    if (bytes !== this.#lastReceivedBytes) {
+      this.#lastReceivedBytes = bytes;
+      this.#lastProgressAt = now;
+      return;
     }
+
+    if (now - this.#lastProgressAt <= this.#config.rtmp.stallTimeoutMs) return;
+    if (this.#stallClosing.has(publisher.id)) return;
+
+    this.#stallClosing.add(publisher.id);
+    this.#logger.warn(`Publicador detenido, cerrando sesión ${publisher.id}`);
+    publisher.socket?.destroy();
+  }
+
+  /**
+   * Latido incondicional. Antes solo latía con cámara o reproductor, así que
+   * un servidor ocioso dejaba de reportar y el panel lo daba por detenido a
+   * los 30 s aunque el servicio siguiera en marcha.
+   */
+  #startHeartbeat() {
+    if (this.#heartbeatTimer) return;
+
+    this.#heartbeatTimer = setInterval(() => {
+      this.#publish({ ...this.#basics() });
+    }, this.#config.dashboard.heartbeatMs);
+
+    this.#heartbeatTimer.unref?.();
   }
 
   #publish(patch) {

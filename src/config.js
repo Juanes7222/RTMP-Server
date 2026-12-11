@@ -32,6 +32,8 @@ export function createConfig(overrides = {}) {
       // Usado por el servidor RTMP para enviar su estado al panel.
       internalUrl: process.env.DASHBOARD_URL ?? 'http://127.0.0.1:8001',
       heartbeatMs: toInt(process.env.HEARTBEAT_MS, 10_000),
+      // Periodo de gracia: una conexión que se cierra antes no se anuncia.
+      connectionDebounceMs: toInt(process.env.CONNECTION_DEBOUNCE_MS, 750),
     },
 
     rtmp: {
@@ -39,6 +41,9 @@ export function createConfig(overrides = {}) {
       // chunk size, GOP cache y ping los gestiona NodeMediaServer v4.
       // Si se define, exige ?sign=<exp>-<md5> al publicar.
       streamKey: process.env.STREAM_KEY ?? '',
+      // Sin tráfico del publicador durante este tiempo se cierra su sesión:
+      // TCP keep-alive solo tarda demasiado en detectar sockets zombi.
+      stallTimeoutMs: toInt(process.env.STALL_TIMEOUT_MS, 10_000),
     },
 
     metrics: {

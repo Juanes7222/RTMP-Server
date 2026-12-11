@@ -8,7 +8,7 @@
     "start": "node server.js",
     "rtmp": "node server.js",
     "dashboard": "node dashboard-server.js",
-    "test": "node --test tests/dashboard.test.js tests/lib.test.js"
+    "test": "node --test tests/dashboard.test.js tests/lib.test.js tests/rtmp.test.js"
   },
   "engines": {
     "node": ">=18.17"
