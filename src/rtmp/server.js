@@ -128,6 +128,7 @@ export class RtmpServer {
   #nmsFactory;
   #pendingNotices = new Map();
   #announcedSessions = new Set();
+  #learnedSequenceHeader = null;
 
   constructor({ config = createConfig(), logger, nmsFactory, bridge } = {}) {
     this.#config = config;
@@ -401,12 +402,25 @@ export class RtmpServer {
     const original = broadcast.broadcastMessage;
 
     broadcast.broadcastMessage = (packet) => {
-      // El conteo es solo telemetría: un paquete malformado no debe tumbar
-      // la sesión del publicador ni impedir la difusión.
+      // Toda esta lógica es telemetría/compatibilidad: un paquete malformado
+      // no debe tumbar la sesión del publicador ni impedir la difusión.
       try {
         if (packet?.flags === 3 || packet?.flags === 4) meter.count();
+
+        // Aprende el sequence header real del emisor y lo reutiliza si otra
+        // sesión publica uno vacío. NMS guarda este paquete como
+        // rtmpVideoHeader, así que mutarlo antes del original corrige también
+        // a los reproductores que se unan después.
+        if (packet?.flags === 2) {
+          if (packet.data?.length > 5 && packet.data[5] === 0x01) {
+            this.#learnedSequenceHeader = Buffer.from(packet.data);
+          } else if (this.#learnedSequenceHeader && packet.data?.length === 5) {
+            packet.data = Buffer.from(this.#learnedSequenceHeader);
+            packet.size = packet.data.length;
+          }
+        }
       } catch (error) {
-        this.#logger.debug(`No se pudo contar el fotograma: ${error.message}`);
+        this.#logger.debug(`No se pudo procesar el paquete: ${error.message}`);
       }
       return original.call(broadcast, packet);
     };

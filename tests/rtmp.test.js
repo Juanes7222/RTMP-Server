@@ -211,6 +211,37 @@ test('el estado no destella con publicaciones efímeras pero sí anuncia las est
   assert.equal(statePatches(posts).at(-1).status, 'camera_only');
 });
 
+test('aprende el SPS/PPS del stream y lo reutiliza si el sequence header sale vacío', async () => {
+  const sps = Buffer.from('67640028ac1ad40f0044fcb35010101078442350', 'hex');
+  const pps = Buffer.from('68ea43cb', 'hex');
+  const record = Buffer.concat([
+    Buffer.from([0x01, sps[1], sps[2], sps[3], 0xff, 0xe1]),
+    Buffer.from([0, sps.length]), sps,
+    Buffer.from([0x01, 0, pps.length]), pps,
+  ]);
+  const validData = Buffer.concat([Buffer.from([0x17, 0, 0, 0, 0]), record]);
+
+  const broadcast = { broadcastMessage(packet) { return packet; } };
+  const { nms } = await harness();
+  nms.emit('postPublish', { ...session('a', '192.168.40.8'), broadcast });
+
+  broadcast.broadcastMessage({ flags: 2, data: validData, size: validData.length });
+  const empty = { flags: 2, data: Buffer.from([0x17, 0, 0, 0, 0]), size: 5 };
+  const patched = broadcast.broadcastMessage(empty);
+
+  assert.equal(patched.data.toString('hex'), validData.toString('hex'));
+  assert.equal(patched.size, validData.length);
+});
+
+test('no inyecta nada antes de haber aprendido un SPS/PPS válido', async () => {
+  const broadcast = { broadcastMessage(packet) { return packet; } };
+  const { nms } = await harness();
+  nms.emit('postPublish', { ...session('a', '192.168.40.8'), broadcast });
+
+  const empty = { flags: 2, data: Buffer.from([0x17, 0, 0, 0, 0]), size: 5 };
+  assert.equal(broadcast.broadcastMessage(empty), empty);
+});
+
 test('un paquete malformado no impide la difusión', async () => {
   let delivered = 0;
   const broadcast = {
